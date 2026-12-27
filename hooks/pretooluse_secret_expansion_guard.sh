@@ -38,7 +38,7 @@ INPUT=$(cat)
 
 # Read into a variable, not $(cat <<...): bash 3.2 on macOS cannot parse quotes there.
 IFS= read -r -d '' ANALYZER <<'PY' || true
-import json, os, re, sys
+import json, os, re, signal, sys
 
 # Rendered text uses control characters instead of real values:
 SEC, UNK, NAMES, PROC = "\x01", "\x02", "\x03", "\x04"  # secret value, unknown value, names of all variables, <(...) reference
@@ -55,6 +55,16 @@ NOT_SECRET_END = re.compile(r"_(FILE|PATH|DIR|SOCK|COUNT|LEN|LENGTH|URL|URI|ENDP
 HARMLESS = set("PATH NODE HOME LANG LC SHELL USER LOGNAME TERM COLORTERM EDITOR VISUAL PAGER TZ PWD OLDPWD SHLVL HOSTNAME HOST PORT DISPLAY PROXY CI ENV DEBUG LOG "
                "VERSION REGION PROFILE TMP TMPDIR TEMP XDG VIRTUAL VENV CONDA PYTHON PYTHONPATH PYENV JAVA GO GOPATH GOROOT CARGO RUSTUP RUBY GEM NVM "
                "HOMEBREW BREW LD DYLD MANPATH INFOPATH MODE BRANCH ARCH OS CUDA NVIDIA RUST LOCALE VSCODE".split())
+
+def names_pattern(pat):
+    """Does grep -o with this pattern show only the names in NAME=value lines, as in ^(A_KEY|B_TOKEN)= ?"""
+    p = pat.replace("[^=]", "x").replace("\\|", "|").replace("\\(", "(").replace("\\)", ")")
+    alts = [""]; depth = 0
+    for ch in p:
+        depth += {"(": 1, ")": -1}.get(ch, 0)
+        if ch == "|" and not depth: alts.append("")
+        else: alts[-1] += ch
+    return all(a.startswith("^") and not re.search(r"\.|\[\^|\\[^wbd]|=(?!\)*$)", a) for a in alts)
 
 def secret_name(n):
     if NOT_SECRET_END.search(n): return False
@@ -82,9 +92,18 @@ ASSIGN = re.compile(r"([A-Za-z_]\w*)(\[[^\]]*\])?(\+?)=")
 META = " \t\n;|&()<>"
 
 class Parser:
-    def __init__(self, s): self.s = s; self.i = 0; self.docs = []
-    def at(self, x): return self.s.startswith(x, self.i)
-    def ch(self): return self.s[self.i] if self.i < len(self.s) else ""
+    # Every loop below must move self.i forward or raise ValueError. As a second line of
+    # defence each look at the input is counted, so a loop that stands still ends with an error.
+    def __init__(self, s): self.s = s; self.i = 0; self.docs = []; self.looks = 0; self.max_looks = 1000 + 100 * len(s)
+    def look(self):
+        self.looks += 1
+        if self.looks > self.max_looks: raise ValueError("no progress")
+    def at(self, x): self.look(); return self.s.startswith(x, self.i)
+    def ch(self): self.look(); return self.s[self.i] if self.i < len(self.s) else ""
+    def full_word(self):
+        a = self.i; w = self.word()
+        if self.i == a: raise ValueError("expected a word")
+        return w
     def blank(self):
         while True:
             if self.ch() and self.ch() in " \t": self.i += 1
@@ -165,10 +184,12 @@ class Parser:
             self.i += len(r); self.blank(); var = None; words = []
             if self.at("(("): self.i = self.s.index("))", self.i) + 2
             else:
-                m = re.compile(r"\w+").match(self.s, self.i); var = m.group(0); self.i = m.end(); self.blank()
+                m = re.compile(r"\w+").match(self.s, self.i)
+                if not m: raise ValueError("expected a name")
+                var = m.group(0); self.i = m.end(); self.blank()
                 if self.reserved() == "in":
                     self.i += 2; self.blank()
-                    while self.ch() and self.ch() not in ";\n": words.append(self.word()); self.blank()
+                    while self.ch() and self.ch() not in ";\n": words.append(self.full_word()); self.blank()
                 else: words = [[("var", "@")]]
             n = Node("for", var=var, words=words, body=self.lst(("done",))); self.need("done")
         elif r == "case":
@@ -181,7 +202,7 @@ class Parser:
                 while self.ch() != ")":
                     self.blank()
                     if self.ch() == "|": self.i += 1
-                    elif self.ch() != ")": self.word()
+                    elif self.ch() != ")": self.full_word()
                 self.i += 1; body += self.lst(("esac",))
             self.need("esac"); n = Node("group", body=body, sub=False, cond=True)
         elif r == "[[":
@@ -191,10 +212,12 @@ class Parser:
                 if not self.ch(): raise ValueError("unclosed [[")
                 if self.at("]]"): self.i += 2; break
                 if self.ch() in META: self.i += 1
-                else: words.append(self.word())
+                else: words.append(self.full_word())
             n = Node("simple", assigns=[], words=[[("lit", "[[")]] + words)
         elif r == "function":
-            self.i += 8; self.blank(); name = re.compile(r"[\w:.-]+").match(self.s, self.i); self.i = name.end(); self.blank()
+            self.i += 8; self.blank(); name = re.compile(r"[\w:.-]+").match(self.s, self.i)
+            if not name: raise ValueError("expected a name")
+            self.i = name.end(); self.blank()
             if self.at("()"): self.i += 2
             return Node("func", name=name.group(0), body=self.command())
         else: return self.simple()
@@ -222,8 +245,7 @@ class Parser:
             if m:
                 self.i = m.end()
                 n.assigns.append((m.group(1), bool(m.group(3) or m.group(2)), self.word(True))); continue
-            a = self.i; w = self.word()
-            if self.i == a: raise ValueError("stuck")
+            a = self.i; w = self.full_word()
             n.words.append(w); self.blank()
             if len(n.words) == 1 and re.compile(r"\(\s*\)").match(self.s, self.i):
                 name = self.s[a:self.i].strip(); self.i = self.s.index(")", self.i) + 1
@@ -245,8 +267,7 @@ class Parser:
                     if self.ch() == "\n": self.newline()
                     elif self.ch() == "|": self.i += 1
                     elif self.ch() != ")":
-                        a = self.i; p += self.word() + [("qlit", " ")]
-                        if self.i == a: raise ValueError("stuck")
+                        p += self.full_word() + [("qlit", " ")]
                 self.i += 1
                 if eq: break
             elif c in META: break
@@ -374,7 +395,9 @@ class Shell:
         if op[:2] in (":-", ":=") or op[:1] in ("-", "="):
             alt = self.text(op.lstrip(":")[1:])
             return alt if v == "" else v + alt if SEC in v + alt or UNK not in v else v
-        if op[:2] == ":?" or op[:1] == "?": return v
+        if op[:2] == ":?" or op[:1] == "?":                                # the message goes to stderr
+            if SEC in self.text(op.lstrip(":")[1:]): self.err = join(self.err, ("value", ""))
+            return v
         if op[:1] == ":":
             m = re.match(r":\s*\(?\s*(-?\d+)\s*\)?\s*(?::\s*(\d+))?$", op)
             if m and (m.group(2) and int(m.group(2)) <= MAX_PREFIX or -MAX_PREFIX <= int(m.group(1)) < 0): return UNK
@@ -428,9 +451,11 @@ class Shell:
             self.cond -= cond; out = join(out, s)
         self.depth -= 1
         return out, err
-    def node(self, n, stdin):
+    def step(self):
         self.steps += 1
         if self.steps > 10000: raise Budget()
+    def node(self, n, stdin):
+        self.step()
         if n.t == "func": self.funcs[n.name] = n.body; return CLEAN, CLEAN
         self.err = CLEAN
         if n.t == "simple":
@@ -456,7 +481,7 @@ class Shell:
             self.cond += n.t == "for" or n.cond
             if n.t == "for":
                 if n.var:
-                    v = " ".join(self.words(n.words)); self.vals[n.var] = v or UNK
+                    v = " ".join(self.words(n.words)); self.vals[n.var] = v or UNK; early = self.err
                 o, e = self.lst(n.body, si)
             else: o, e = (self.sub if n.sub else self.lst)(n.body, si)
             self.cond -= n.t == "for" or n.cond
@@ -506,6 +531,7 @@ class Shell:
 
     # -- commands
     def run(self, args, si):
+        self.step()
         args = [a for a in args]
         while True:
             if not args: return CLEAN, CLEAN
@@ -733,8 +759,7 @@ class Shell:
             if any(o == "--invert-match" or re.match(r"-[a-zA-Z]*v", o) for o in opts):
                 return CLEAN if lines and all(w in pat.upper() for w in ("KEY", "TOKEN", "SECRET", "PASS")) else same
             if lines and any(o == "--only-matching" or re.match(r"-[a-zA-Z]*o", o) for o in opts):
-                p = pat.replace("[^=]", "")
-                if p.startswith("^") and "=" not in p and "." not in p: return only_names
+                if names_pattern(pat): return only_names
             if kind == "env" and any(re.match(r"-\d*[ABC]|-\d+$|--(context|after|before)", o) for o in opts): return same
             if kind == "env": return ("lines", None) if selects_secret(pat) else CLEAN
         return same
@@ -924,11 +949,15 @@ class Code:
     def leaks(self, implicit=False):
         code = self.code; lang = self.lang
         prints = [m.end() for m in re.finditer(r"(?<![\w.$])(?:" + PRINTS[lang] + r")(?![\w])", code) if self.str_at[m.start()] is None]
-        if re.search(r"system|popen|subprocess|exec|spawn|`|%x", code) and lang not in ("jq",):
-            texts = [x.strip("bru")[1:-1] for x in re.findall(Q, code)]
-            texts += [" ".join(y[1:-1] for y in re.findall(Q, x)) for x in re.findall(r"\[[^\[\]]*\]", code)]
+        if lang != "jq":                                              # shell commands started from the code
+            texts = []
+            for m in re.finditer(r"\b(?:system|popen|Popen|run|call|check_output|check_call|getoutput|getstatusoutput|exec\w*|spawn\w*|shell_exec|passthru)\b[\s(\[]*[a-z]?((?:" + Q + r")(?:\s*,\s*\[?\s*(?:" + Q + r"))*)", code):
+                words = [w.lstrip("bru")[1:-1] for w in re.findall(Q, m.group(1))]
+                texts += [words[0], words]
+            if lang in ("rb", "pl", "php"): texts += re.findall(r"`([^`]*)`", code) + re.findall(r"%x[({\[]([^)}\]]*)", code)
             for t in texts:
-                o, e = self.sh.source(t)
+                try: o, e = self.sh.source(t) if isinstance(t, str) else self.sh.run(t, CLEAN)
+                except (ValueError, IndexError, AttributeError): continue
                 if o[0] or e[0]: return True
         if ENVIRON.search(code) and (prints or implicit): return True
         for m in re.finditer(r"for\s*\(?\s*(?:const|let|var)?\s*[\[(]?\s*\w+\s*,\s*(\w+)[\])]*\s+(?:in|of)\s+[^:\n]*?(?:environ\S*\.items|entries\(process\.env)", code): self.ids.add(m.group(1))
@@ -985,13 +1014,34 @@ def short_formats(args):
 def sh_secret(sh, name): return SEC in sh.value(name) if name else False
 
 # ------------------------------------------------------------------------ main
+ANALYSIS_LIMIT, FALLBACK_LIMIT = 0.8, 0.3                               # seconds
+class Timeout(BaseException): pass                                      # not an Exception: nothing below may swallow it
+
+def limited(seconds, f, *args):
+    def stop(*_): raise Timeout()
+    signal.signal(signal.SIGALRM, stop); signal.setitimer(signal.ITIMER_REAL, seconds)
+    try: return f(*args)
+    finally: signal.setitimer(signal.ITIMER_REAL, 0)
+
+def analyse(c):
+    """-> the part of the command that prints a secret, or None. Raises when the command cannot be analysed."""
+    sh = Shell(); sh.src = c
+    out, err = sh.lst(Parser(c).top())
+    return sh.src if out[0] or err[0] else None
+
 def fallback(c):
-    """Text patterns, used only when the command cannot be parsed."""
-    v = r"[A-Za-z_0-9]*(" + WORDS + r")[A-Za-z_0-9]*"
-    for p in (r"\b(echo|printf|print)\b[^|;\n]*\$\{?" + v, r"\bprintenv\s+" + v, r"<<<\s*\"?\$\{?" + v, r"\b(declare|typeset)\s+-p\s+" + v,
-              r"\b(env|set|export -p)\b[^|\n]*\|\s*grep[^|\n]*(KEY|TOKEN|SECRET|PASS)", r"\$\{" + v + r":-[^}]*\}"):
+    """Text patterns, used only when the command cannot be parsed or takes too long."""
+    v = r"\w{0,60}(?:" + WORDS + r")"
+    for p in (r"\b(?:echo|printf|print)\b[^|;\n]{0,500}?\$\{?" + v, r"\bprintenv\s{1,9}" + v, r"<<<\s{0,9}\"?\$\{?" + v, r"\b(?:declare|typeset)\s{1,9}-p\s{1,9}" + v,
+              r"\b(?:env|set|export -p)\b[^|\n]{0,200}\|\s{0,9}grep[^|\n]{0,200}(?:KEY|TOKEN|SECRET|PASS)", r"\$\{" + v + r"\w{0,60}:-"):
         m = re.search(p, c)
         if m: return m.group(0)
+
+def check(c):
+    try: return limited(ANALYSIS_LIMIT, analyse, c)
+    except (Exception, Timeout): pass
+    try: return limited(FALLBACK_LIMIT, fallback, c)
+    except Timeout: return "(command too long to analyse)" if re.search(r"\$\{?\w{0,60}(?:" + WORDS + ")", c) else None
 
 def main():
     try: d = json.load(sys.stdin)
@@ -999,12 +1049,7 @@ def main():
     if not isinstance(d, dict) or d.get("tool_name") != "Bash": return
     c = (d.get("tool_input") or {}).get("command") or ""
     if "SECRET_PRINT_OK" in c: return
-    c = re.sub(r"[\x00-\x04]", "", c.replace("\r\n", "\n"))
-    sh = Shell(); sh.src = c
-    try:
-        out, err = sh.lst(Parser(c).top())
-        hit = sh.src if out[0] or err[0] else None
-    except (Exception, RecursionError): hit = fallback(c)
+    hit = check(re.sub(r"[\x00-\x04]", "", c.replace("\r\n", "\n")))
     if hit: print(" ".join(hit.split())[:80].encode("ascii", "replace").decode())
 if __name__ == "__main__": main()
 PY

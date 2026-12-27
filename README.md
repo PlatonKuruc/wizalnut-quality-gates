@@ -45,6 +45,7 @@ The guard reads the command text before it runs. It reduces accidents; it is not
 - **Code inside one-liners.** Simple variables, functions, lists and dict items are followed, but this is text analysis, not an interpreter: classes, callbacks, helper libraries (`dotenv_values`, framework settings) and values that pass through several steps can be missed. Lua, R, Go, PowerShell, AppleScript and Makefiles are not analysed.
 - **Launchers.** Common ones are followed (`docker exec`, `kubectl exec`, `doppler run`, `op run`, `npx`, `uv run`, `ssh`, `watch`, ...); one that is not on the list hides the command behind it.
 - **Disguised commands.** Encoded text (`base64 -d | bash`) and names assembled from values the guard cannot see.
+- **Very long or damaged commands.** The analysis stops after about a second, or when the command cannot be parsed; only a few simple patterns (`echo $KEY`, `printenv KEY`, ...) are checked then.
 - **Pieces of a secret.** Up to 12 characters may be shown, for prefix checks. Several such commands together can reveal more.
 
 ## Install as a plugin

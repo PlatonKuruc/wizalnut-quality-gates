@@ -393,6 +393,17 @@ echo "$MY_API_KEY" | xargs -I % sh -c 'echo %'
 echo "$MY_API_KEY" | xargs -I% echo %
 doppler run --command='echo $MY_API_KEY'
 env | perl -pe 's/=(.*)/: $1/'
+secret in the error message of :? :: : "${MY_API_KEY:?$MY_API_KEY}"
+: "${OTHER?bad key $MY_API_KEY}"
+env | grep -oE '^MY_API_KEY=.*'
+env | grep -oE '^A=|[a-z0-9-]{20,}'
+env | grep -oE '^MY_API_KEY\S*'
+python3 -c 'import subprocess; subprocess.run("echo $MY_API_KEY", shell=True)'
+python3 -c 'import subprocess; subprocess.call(["bash", "-c", "echo $MY_API_KEY"])'
+node -e 'require("child_process").spawnSync("printenv",["MY_API_KEY"],{stdio:"inherit"})'
+ruby -e 'puts `printenv MY_API_KEY`'
+ruby -e 'system "echo $MY_API_KEY"'
+perl -e 'system("env")'
 CASES
 
 cases 0 'harmless commands -> allow' <<'CASES'
@@ -650,6 +661,12 @@ env | grep -i cuda
 env | grep -iE 'rust|locale|vscode'
 doppler run --command='npm test'
 ls | xargs -I % echo "file %"
+names only with grep -o and a trailing = :: env | grep -Eo '^(MY_API_KEY|OTHER_TOKEN)='
+env | grep -o '^[A-Z_]*KEY='
+: "${MY_API_KEY:?is missing}"
+python3 -c 'import subprocess,json; d=json.load(open("p.json")); print(d["env"]["NAME"]); subprocess.run(["ls"])'
+node -e 'const {execSync}=require("child_process"); const p=require("./package.json"); console.log(p["env"], execSync("git status").toString())'
+python3 - <<'EOF'⏎import subprocess⏎for l in("a","b"): print(l)⏎cfg = {"set": 1, "env": "prod"}⏎subprocess.run(["docker", "compose", "up", "-d"])⏎EOF
 CASES
 
 echo "──────────────"; echo "  passed: $OK · failed: $BAD"; [ "$BAD" -eq 0 ]
