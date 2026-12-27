@@ -54,7 +54,7 @@ NOT_SECRET = re.compile(r"AUTHOR(?!I)|KEYBOARD|KEYTOOL|KEYCHAIN|KEYMAP|KEYWORD|K
 NOT_SECRET_END = re.compile(r"_(FILE|PATH|DIR|SOCK|COUNT|LEN|LENGTH|URL|URI|ENDPOINT|NAME|COLUMN|ENABLED|LIMIT|TTL|TYPE)$", re.I)
 HARMLESS = set("PATH NODE HOME LANG LC SHELL USER LOGNAME TERM COLORTERM EDITOR VISUAL PAGER TZ PWD OLDPWD SHLVL HOSTNAME HOST PORT DISPLAY PROXY CI ENV DEBUG LOG "
                "VERSION REGION PROFILE TMP TMPDIR TEMP XDG VIRTUAL VENV CONDA PYTHON PYTHONPATH PYENV JAVA GO GOPATH GOROOT CARGO RUSTUP RUBY GEM NVM "
-               "HOMEBREW BREW LD DYLD MANPATH INFOPATH MODE BRANCH ARCH OS".split())
+               "HOMEBREW BREW LD DYLD MANPATH INFOPATH MODE BRANCH ARCH OS CUDA NVIDIA RUST LOCALE VSCODE".split())
 
 def secret_name(n):
     if NOT_SECRET_END.search(n): return False
@@ -513,12 +513,14 @@ class Shell:
             c = os.path.basename(args[0])
             if c not in WRAP_ARG: break
             if c == "command" and args[1:2] and args[1] in ("-v", "-V"): return CLEAN, CLEAN
-            i = 1; has_arg = WRAP_ARG[c]
+            i = 1; has_arg = WRAP_ARG[c]; slot = "{}"
             while i < len(args) and args[i].startswith("-") and args[i] != "-":
                 a = args[i]; i += 1
                 if a == "--": break
+                if c == "xargs" and a[:2] == "-I" and a[2:]: slot = a[2:]
                 if c == "env" and a in ("-S", "--split-string") and i < len(args): args[i:i + 1] = args[i].split(); break
                 if not a.startswith("--") and a[-1] in has_arg and len(a) == 2:
+                    if a == "-I" and i < len(args): slot = args[i]
                     if c == "xargs" and a == "-a" and i < len(args): si = self.read_file(args[i])
                     i += 1
             if c in ("env", "sudo", "doas"):
@@ -527,7 +529,7 @@ class Shell:
             if c == "env" and i >= len(args): return ("env", None), CLEAN
             if c == "xargs":
                 rest = args[i:] or ["echo"]
-                if si[0]: rest = [r.replace("{}", SEC) for r in rest] + [SEC]
+                if si[0]: rest = [r.replace(slot, SEC) for r in rest] + [SEC]
                 else: rest = rest + ((si[1] or "").split() or [UNK])
                 args = rest; si = CLEAN; continue
             args = args[i:]
@@ -680,6 +682,7 @@ class Shell:
         if c in ("docker", "podman", "kubectl", "docker-compose", "oc", "nerdctl"):
             start = next((i + 1 for i, a in enumerate(rest[:8]) if a in ("exec", "run")), len(rest))
         if c in ("npm", "pnpm", "yarn") and rest[:1] and rest[0] not in ("exec", "x", "dlx"): return CLEAN, CLEAN
+        rest = [x for a in rest for x in (a.split("=", 1) if re.match(r"--(command|call|run)=", a) else [a])]
         for i in range(start, len(rest)):
             a = rest[i]; name = os.path.basename(a); prev = rest[i - 1] if i else ""
             if prev in ("-c", "-C", "--call", "--command", "--run") and c not in ("docker", "podman", "kubectl", "docker-compose", "oc", "nerdctl", "uv", "strace"): o, e = self.source(a, si)
@@ -797,6 +800,7 @@ class Shell:
             f = si if not args or args[0] == "-" else self.read_file(args[0])
             if not f[1] and not f[0]: return CLEAN, CLEAN
             code = f[1] or ""; si = CLEAN; args = args[1:]
+        if implicit and si[0] in ("env", "lines") and re.fullmatch(r"\s*s/=\.\*\$?/[^/$&\\]*/g?;?\s*", code): return (None, NAMES), CLEAN
         if implicit and si[0] and lang in ("pl", "rb"): return (si[0], None), CLEAN       # perl -pe, ruby -pe print every line
         if any(SEC in a for a in args): idents |= {"argv", "ARGV"}
         return (("value", None) if Code(self, lang, code, idents, si[0]).leaks(implicit) else CLEAN), CLEAN
@@ -962,7 +966,7 @@ class Code:
             m = re.match(r"\s*\(", code[p:]) if p or not implicit else None
             s = p + m.end() if m else p
             e = self.end(s, "" if m else ";\n" if p or not implicit else "")
-            if self.stdin and lang in ("awk", "pl", "rb") and not code[s:e].strip(): return True
+            if self.stdin and lang in ("awk", "pl", "rb") and re.fullmatch(r"\s*((uc|lc|reverse)(first)?)?\s*", code[s:e]): return True
             if any(s <= a < e and self.exposed(a, b, s) for a, b in src): return True
         return False
 

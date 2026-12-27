@@ -388,6 +388,11 @@ x=$(printenv MY_API_KEY); echo "${x%%=*}"
 python3 - <<'EOF'⏎import os⏎def show(name):⏎    print(name, os.environ[name])⏎show("MY_API_KEY")⏎EOF
 echo "$MY_API_KEY" > a; mv a b; head b
 env | grep -B1 -A1 NODE_ENV
+echo "$MY_API_KEY" | perl -ne 'print uc'
+echo "$MY_API_KEY" | xargs -I % sh -c 'echo %'
+echo "$MY_API_KEY" | xargs -I% echo %
+doppler run --command='echo $MY_API_KEY'
+env | perl -pe 's/=(.*)/: $1/'
 CASES
 
 cases 0 'harmless commands -> allow' <<'CASES'
@@ -640,6 +645,11 @@ python3 -m http.server 8000
 perl -pe 's/a/b/' README.md
 http GET https://api.example.com "Authorization: Bearer $MY_API_KEY"
 wget -q --header="Authorization: Bearer $MY_API_KEY" https://api.example.com
+env | perl -pe 's/=.*/=***/'
+env | grep -i cuda
+env | grep -iE 'rust|locale|vscode'
+doppler run --command='npm test'
+ls | xargs -I % echo "file %"
 CASES
 
 echo "──────────────"; echo "  passed: $OK · failed: $BAD"; [ "$BAD" -eq 0 ]
