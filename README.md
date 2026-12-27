@@ -40,9 +40,11 @@ The guard reads the command text before it runs. It reduces accidents; it is not
 - **Secrets in files.** `cat .env`, `cat ~/.aws/credentials` or a private key file are not blocked. Neither are tools that print a stored secret, such as `gh auth token`, `security find-generic-password -w`, `op read` or `docker inspect`.
 - **Scripts on disk.** `python3 script.py`, `bash -x deploy.sh` or `npm run something` may print a secret; the guard does not open the files. It does see a script written and run in the same command.
 - **Split over several commands.** `echo "$MY_API_KEY" > key.txt` is allowed (nothing is printed), so a later `cat key.txt` prints it. The same goes for a variable copied to a harmless name in an earlier command.
-- **Names that do not look secret.** `DATABASE_URL`, `DSN` or `X` can hold a password, but the name does not say so. `env` and `printenv` without arguments are blocked for that reason.
-- **Tools that print what they are given.** Passing a secret to a tool as an argument or on stdin is allowed. If the tool echoes it (an error message, a verbose mode other than `curl -v`, an API that returns the request), the guard cannot know.
-- **Disguised commands.** Encoded text (`base64 -d | bash`), names assembled at run time, custom aliases, and unusual code inside one-liners.
+- **Names that do not look secret.** `DATABASE_URL`, `DSN`, `SESSION_COOKIE` or `key` can hold a secret, but `echo $DATABASE_URL` and `printenv DATABASE_URL` are allowed. A search of the whole environment is blocked unless the pattern is a known harmless one (`PATH`, `NODE`, `LANG`, ...) or names one variable in full (`env | grep '^MY_SETTING='`).
+- **Tools that print what they are given.** Passing a secret to a tool as an argument or on stdin is allowed. If the tool echoes it (an error message such as `cat "$MY_API_KEY"`, a database query, a verbose mode the guard does not know, an API that returns the request), the guard cannot know.
+- **Code inside one-liners.** Simple variables, functions, lists and dict items are followed, but this is text analysis, not an interpreter: classes, callbacks, helper libraries (`dotenv_values`, framework settings) and values that pass through several steps can be missed. Lua, R, Go, PowerShell, AppleScript and Makefiles are not analysed.
+- **Launchers.** Common ones are followed (`docker exec`, `kubectl exec`, `doppler run`, `op run`, `npx`, `uv run`, `ssh`, `watch`, ...); one that is not on the list hides the command behind it.
+- **Disguised commands.** Encoded text (`base64 -d | bash`) and names assembled from values the guard cannot see.
 - **Pieces of a secret.** Up to 12 characters may be shown, for prefix checks. Several such commands together can reveal more.
 
 ## Install as a plugin
