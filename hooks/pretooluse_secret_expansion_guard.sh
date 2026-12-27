@@ -38,7 +38,7 @@ INPUT=$(cat)
 
 # Read into a variable, not $(cat <<...): bash 3.2 on macOS cannot parse quotes there.
 IFS= read -r -d '' ANALYZER <<'PY' || true
-import json, os, re, signal, sys
+import bisect, json, os, re, signal, sys
 
 # Rendered text uses control characters instead of real values:
 SEC, UNK, NAMES, PROC = "\x01", "\x02", "\x03", "\x04"  # secret value, unknown value, names of all variables, <(...) reference
@@ -856,9 +856,63 @@ SAFE_AFTER = re.compile(r"\s*(?:is\b|not\s+in\b|in\b|[=!]==?|<|>|\?(?![.?])|&&|a
                         r"start_with\?|end_with\?|keys)(?!\w)|\|\s*(?:length|type|keys|has|startswith|test|not|utf8bytelength)\b(?!\s*,))")
 SAFE_BEFORE = re.compile(r"(?:!|\b(?:not|typeof|if|unless|defined\??|exists|in|import|keys|scalar|length|len)[\s(]*)(?:os\.)?$")
 
+METHOD = re.compile(r"\s*\??\.(\w+)(?:\(([^()]*)\))?"); INDEX = re.compile(r"\s*\[([^\]]*)\]"); PAREN = re.compile(r"\s*\(")
+PLAIN_FIELD = re.compile(r"(?:\[[\"\x27]|\.)(?:url|name|id|status|status_code|host|user|email|port|data|model|text|json)\b")
+WHOLE_ENV = re.compile(r"(?:os\.)?environb?(?!\w|\s*\[|\.(?:items|values|get))|process\.env(?![\w.\[])")
+REGEX = re.compile(r"/(?:[^/\\\[\n]|\\.|\[(?:[^\]\\\n]|\\.)*\])+/\w*")
+SUBST = re.compile(r"(?:s|tr|y)([/|,#!])(?:(?!\1)[^\\\n]|\\.)*\1(?:(?!\1)[^\\\n]|\\.)*\1\w*|m([/|,#!])(?:(?!\2)[^\\\n]|\\.)*\2\w*")
+
 class Code:
+    def scan(self, code):
+        """Blanks out comments and records, for every position, the string literal and the open parenthesis around it."""
+        lang = self.lang; n = len(code); out = list(code); str_at = [None] * (n + 1); open_at = [-1] * (n + 1)
+        stack = []; close = {}; q = None; base = 0; i = 0; prev = ""     # prev: last character that is not a blank
+        one_line = lang in ("py", "js", "awk"); hash_comment = lang in ("py", "rb", "pl", "php", "awk"); slash_comment = lang in ("js", "php")
+        def blank(a, b):
+            for k in range(a, b): out[k] = "\n" if code[k] == "\n" else " "; open_at[k] = stack[-1] if stack else -1
+        while i < n:
+            c = code[i]; open_at[i] = stack[-1] if stack else -1
+            if q is None:
+                if hash_comment and c == "#" and (lang not in ("rb", "pl") or i == 0 or code[i - 1] in " \t\n;{}(),") or slash_comment and code.startswith("//", i):
+                    j = code.find("\n", i); j = n if j < 0 else j; blank(i, j); i = j; continue
+                if slash_comment and code.startswith("/*", i):
+                    j = code.find("*/", i + 2); j = n if j < 0 else j + 2; blank(i, j); i = j; continue
+                if c == "/" and lang in ("js", "rb", "pl", "awk") and (prev in "" or prev in "(,=:[!&|?{};~\n"):       # a regular expression
+                    m = REGEX.match(code, i)
+                    if m:
+                        for k in range(i, m.end()): str_at[k] = i; open_at[k] = open_at[i]
+                        i = m.end(); prev = "/"; continue
+                if lang == "pl" and c in "smty" and (i == 0 or not re.match(r"[\w$@%>-]", code[i - 1])):
+                    m = SUBST.match(code, i)
+                    if m:
+                        for k in range(i, m.end()): open_at[k] = open_at[i]
+                        i = m.end(); prev = "/"; continue
+                if c in "\"\x27`" and lang != "jq":
+                    q = (c * 3 if lang == "py" and code.startswith(c * 3, i) else c, i); base = len(stack); str_at[i] = i
+                    if len(q[0]) == 3:
+                        for k in (1, 2): str_at[i + k] = i; open_at[i + k] = open_at[i]
+                        i += 2
+            else:
+                str_at[i] = q[1]
+                if c == "\\" and i + 1 < n: i += 1; str_at[i] = q[1]; open_at[i] = open_at[i - 1]
+                elif code.startswith(q[0], i) or c == "\n" and one_line and q[0] in ("\"", "\x27"):
+                    for k in range(len(q[0])): str_at[i + k] = None; open_at[i + k] = open_at[i]
+                    i += len(q[0]) - 1
+                    for o in stack[base:]: close[o] = i
+                    del stack[base:]; q = None; base = 0
+            if c == "(": stack.append(i)
+            elif c == ")" and len(stack) > base: close[stack.pop()] = i + 1
+            if c not in " \t": prev = c
+            i += 1
+        if q:                                                         # never closed: do not let it hide the rest
+            for k in range(q[1], n): str_at[k] = None
+        open_at[n] = stack[-1] if stack else -1
+        for o in stack: close[o] = n
+        self.str_at, self.open_at, self.close = str_at, open_at, close
+        return "".join(out)
     def __init__(self, sh, lang, code, idents=(), stdin=None, names_only=False):
         self.sh = sh; self.lang = lang; self.ids = set(idents); self.stdin = stdin; self.names_only = names_only
+        code = self.scan(code)
         if lang in ("py", "js", "rb"):                                # e = os.environ; from os import environ as e
             for m in re.finditer(r"\b(\w+)\s*=\s*(os\.environ|process\.env|ENV)\s*(?=[;\n]|$)|import\s+(environ|getenv)\s+as\s+(\w+)", code):
                 a, b = (m.group(1), m.group(2)) if m.group(1) else (m.group(4), "os." + m.group(3))
@@ -868,20 +922,23 @@ class Code:
         self.defs = {}; self.returns = set()                          # functions defined here: name -> parameters
         for m in re.finditer(r"\b(?:def|function|fn|sub)\s+(\w+)\s*\(([^()]*)\)|\b(\w+)\s*=\s*(?:async\s*)?(?:function\s*)?(?:\(([^()]*)\)|(\w+))\s*(?:=>|\{)", code):
             self.defs[m.group(1) or m.group(3)] = re.findall(r"\$?\b([A-Za-z_]\w*)\s*(?:[:=][^,]*)?(?:,|$)", m.group(2) or m.group(4) or m.group(5) or "")
-        self.code = code
-        self.str_at = [None] * (len(code) + 1); q = None; i = 0      # start of the string literal around each position
-        while i < len(code):
-            c = code[i]
-            if q is None and c in "\"\x27`" and lang != "jq": q = (c, i)
-            elif q and c == "\\": self.str_at[i] = q[1]; i += 1
-            elif q and c == q[0]: q = None
-            if i < len(code): self.str_at[i] = q[1] if q else None
-            i += 1
+        self.code = code = self.scan(code)
+        self.owners = [(m.start(), m.group(1) or m.group(2)) for m in
+                       re.finditer(r"\b(?:def|function|sub)\s+(\w+)|\b(\w+)\s*=\s*(?:async\s*)?(?:function|\([^()]*\)\s*=>|\w+\s*=>)", code)]
         lits = " ".join(re.findall(Q, code))
         self.dynamic = any(sh_secret(sh, n) for n in re.findall(r"\w+", lits)) or bool(re.search(LOOP[lang], code))
     def real(self, pos):
         s = self.str_at[pos]
         return s is None or s == pos or self.lang in ("pl", "php") or "{" in self.code[s:pos]
+    def hits(self, src, lo, hi):
+        """Sources that start in [lo, hi) and are still readable in the expression that begins at lo."""
+        i = bisect.bisect_left(src, (lo, 0))
+        while i < len(src) and src[i][0] < hi:
+            if self.exposed(src[i][0], src[i][1], lo): yield src[i]
+            i += 1
+    def hit(self, src, lo, hi): return next(self.hits(src, lo, hi), None) is not None
+    def args_end(self, i):                                            # i: just after an opening parenthesis
+        return self.close[i - 1] - 1 if i - 1 in self.close else self.end(i, "")
     def sources(self):
         out = [m.span() for m in re.finditer(SEC, self.code)]
         for m in re.finditer(ACCESS[self.lang], self.code):
@@ -891,11 +948,14 @@ class Code:
             name = re.sub(r"^[bru]?[\"\x27`]|[\"\x27`]$", "", a)
             if (sh_secret(self.sh, name) if lit else self.dynamic and a) and self.real(m.start()): out.append(m.span())
         out += [m.span() for m in re.finditer(DUMP[self.lang], self.code) if self.real(m.start())]
-        for n in self.ids:
-            for m in re.finditer((r"(?<!\w)" if n in ("argv", "ARGV") else r"(?<![\w.])") + re.escape(n) + r"\b(?!\s*=[^=]|\s*:=)", self.code):
+        argv = self.ids & {"argv", "ARGV"}; names = sorted(self.ids - argv, key=len, reverse=True)
+        pats = [r"(?<!\w)(?:argv|ARGV)"] if argv else []
+        if names: pats.append(r"(?<![\w.])(?:" + "|".join(map(re.escape, names)) + ")")
+        for p in pats:
+            for m in re.finditer(p + r"\b(?!\s*=[^=]|\s*:=)", self.code):
                 s = self.str_at[m.start()]
-                if re.match(r"(?:\[[\"\x27]|\.)(?:url|name|id|status|status_code|host|user|email|port|data|model|text|json)\b", self.code[m.end():]): continue
-                if s is None or re.search(r"(\{|\$)\s*$", self.code[s:m.start()]) or "{" in self.code[s:m.start()] and self.lang in ("py", "js", "rb"): out.append(m.span())
+                if PLAIN_FIELD.match(self.code, m.end()): continue
+                if s is None or re.search(r"(\{|\$)\s*$", self.code[max(s, m.start() - 40):m.start()]) or "{" in self.code[s:m.start()] and self.lang in ("py", "js", "rb"): out.append(m.span())
         for n in self.returns:
             out += [m.span() for m in re.finditer(r"(?<![\w.])(?<!def )(?<!function )" + n + r"\([^()]*\)", self.code)]
         for n, f in self.sh.files.items():                            # a file that this command filled with a secret
@@ -904,35 +964,29 @@ class Code:
             pat = {"py": r"sys\.stdin(?:\.buffer)?(?:\.read\w*\(\))?|(?<!\w)input\(\)", "awk": r"\$\w+" if not self.names_only else r"\$(?!1\b)\w+",
                    "js": r"readFileSync\([^()]*\)", "rb": r"STDIN\.\w+|\$stdin\.\w+|gets|\$_|ARGF\.\w+", "pl": r"<STDIN>|<>|\$_", "php": r"STDIN|php://stdin", "jq": r"\x00"}[self.lang]
             out += [m.span() for m in re.finditer(pat, self.code)]
-        return out
+        return sorted(set(out))
     def exposed(self, a, b, start):
         """Is the value at [a, b) still readable in the expression that begins at start?"""
-        code = self.code; stack = []
-        if SAFE_BEFORE.search(code[start:a]): return False
-        for i in range(start, a):
-            if code[i] == "(" : stack.append(i)
-            elif code[i] == ")" and stack: stack.pop()
+        code = self.code; o = self.open_at[a]
+        if SAFE_BEFORE.search(code[max(start, a - 60):a]): return False
         while True:
             while True:
-                m = re.match(r"\s*\??\.(\w+)(?:\(([^()]*)\))?", code[b:])
-                if m and m.group(1) == "split" and re.match(r"[\"\x27]=[\"\x27]", m.group(2) or "") and re.match(r"\[0\]", code[b + m.end():]): return False
+                m = METHOD.match(code, b)
+                if m and m.group(1) == "split" and re.match(r"[\"\x27]=[\"\x27]", m.group(2) or "") and code.startswith("[0]", m.end()): return False
                 if m and m.group(1) in ("slice", "substring", "substr") and short(m.group(2) or ""): return False
                 if not m or m.group(1).lower() not in KEEPS: break
-                b += m.end()
-            m = re.match(r"\s*\[([^\]]*)\]", code[b:])
+                b = m.end()
+            m = INDEX.match(code, b)
             if m and short(m.group(1).replace("..", ",").replace(":", ",") if not m.group(1).startswith(":") else "0," + m.group(1)[1:]): return False
             if SAFE_AFTER.match(code, b): return False
-            if not stack: return True
-            o = stack.pop(); m = re.search(r"([\w$?!]+)\s*$", code[start:o]); name = m.group(1).lower() if m else ""
-            depth = 0; e = o
-            while e < len(code):
-                depth += {"(": 1, ")": -1}.get(code[e], 0); e += 1
-                if not depth: break
+            if o < start: return True
+            m = re.search(r"([\w$?!]+)\s*$", code[max(start, o - 60):o]); name = m.group(1).lower() if m else ""
+            e = self.close.get(o, len(code))
             if name in ("substr", "mb_substr"):
                 if short(",".join(code[b:e - 1].split(",")[1:]), 1): return False
             elif name in ("list", "sorted", "set", "tuple", "len") and re.fullmatch(r"(?:os\.)?environb?", code[a:b]): return False
             elif name and name not in KEEPS and name not in ("if", "and", "or", "return"): return False
-            b = e
+            b = e; o = self.open_at[o]
     def end(self, i, stops):
         depth = 0; code = self.code
         while i < len(code):
@@ -970,33 +1024,42 @@ class Code:
         if self.stdin and lang == "js":
             if re.search(r"process\.stdin\.pipe\(\s*process\.std", code): return True
             self.ids.update(re.findall(r"\.on\(\s*[\"\x27]data[\"\x27]\s*,\s*\(?(\w+)", code))
+        calls = list(re.finditer(r"(?<![\w.])(?<!def )(?<!function )(" + "|".join(map(re.escape, self.defs)) + r")\(", code)) if self.defs else []
         for _ in range(6):
+            self.ids -= {"self", "cls", "this", "None", "True", "False", "null"}
             before = len(self.ids) + len(self.returns); src = self.sources()
-            for m in re.finditer(r"(?<![\w.\]])\$?([A-Za-z_]\w*(?:\.\w+)*)(?:\[[^\]\n]*\])*((?:\s*,\s*\w+)*)\s*(?::\s*[\w.\[\]]+\s*)?(?:\|\||\?\?|\+|:|\.)?=(?![=~>])", code):
-                if self.str_at[m.start()] is not None: continue
+            for m in re.finditer(r"(?<![\w.\]])\$?([A-Za-z_]\w*(?:\.\w+)*)(?:\[[^\]\n]*\])*((?:[ \t]*,[ \t]*\w+)*)[ \t]*(?::[ \t]*[\w.\[\]]+[ \t]*)?(?:\|\||\?\?|\+|:|\.)?=(?![=~>])", code):
+                if self.str_at[m.start()] is not None or not src: continue
                 e = self.end(m.end(), ";\n" if m.group(2) else ";\n,")
-                if any(m.end() <= a < e and self.exposed(a, b, m.end()) for a, b in src): self.ids |= {m.group(1)} | set(re.findall(r"\w+", m.group(2)))
+                if self.hit(src, m.end(), e): self.ids |= {m.group(1)} | set(re.findall(r"\w+", m.group(2)))
             for m in re.finditer(r"(?<![\w.])(\w+)\.(?:append|push|add|extend|insert|update|unshift)\(", code):
-                if any(m.end() <= a < self.end(m.end(), "") and self.exposed(a, b, m.end()) for a, b in src): self.ids.add(m.group(1))
-            for n, params in self.defs.items():
-                for m in re.finditer(r"(?<![\w.])(?<!def )(?<!function )" + n + r"\(", code):
-                    if any(m.end() <= a < self.end(m.end(), "") and self.exposed(a, b, m.end()) for a, b in src): self.ids.update(params)
+                if self.hit(src, m.end(), self.args_end(m.end())): self.ids.add(m.group(1))
+            for m in calls:
+                params = self.defs[m.group(1)]
+                for h in self.hits(src, m.end(), self.args_end(m.end())):
+                    before_it = code[m.end():h[0]]; args = [""]; depth = 0
+                    for ch in before_it:
+                        depth += {"(": 1, "[": 1, "{": 1, ")": -1, "]": -1, "}": -1}.get(ch, 0)
+                        if ch == "," and not depth: args.append("")
+                        else: args[-1] += ch
+                    kw = re.match(r"\s*(\w+)\s*=(?!=)", args[-1])
+                    self.ids.update([kw.group(1)] if kw else params[len(args) - 1:len(args)] or params[-1:])
             for m in re.finditer(r"\breturn\b", code):
-                owner = [d for d in re.finditer(r"\b(?:def|function|sub)\s+(\w+)|\b(\w+)\s*=\s*(?:async\s*)?(?:function|\([^()]*\)\s*=>|\w+\s*=>)", code[:m.start()])]
-                if owner and any(m.end() <= a < self.end(m.end(), ";\n") and self.exposed(a, b, m.end()) for a, b in src): self.returns.add(owner[-1].group(1) or owner[-1].group(2))
+                k = bisect.bisect_left(self.owners, (m.start(), ""))
+                if k and self.hit(src, m.end(), self.end(m.end(), ";\n")): self.returns.add(self.owners[k - 1][1])
             for m in re.finditer(r"\bfor\s*\(?\s*(?:const |let |var )?\s*(\w+)\s+(?:in|of)\s+", code):
                 e = self.end(m.end(), ":;\n")
-                if any(m.end() <= a < e and self.exposed(a, b, m.end()) and not re.match(r"(?:os\.)?environb?(?!\w|\s*\[|\.(?:items|values|get))|process\.env(?![\w.\[])", code[a:]) for a, b in src):
+                if any(not WHOLE_ENV.match(code, a) for a, _ in self.hits(src, m.end(), e)):
                     self.ids.add(m.group(1))
             if len(self.ids) + len(self.returns) == before: break
         src = self.sources()
         if implicit: prints.append(0)
         for p in prints:
-            m = re.match(r"\s*\(", code[p:]) if p or not implicit else None
-            s = p + m.end() if m else p
-            e = self.end(s, "" if m else ";\n" if p or not implicit else "")
+            m = PAREN.match(code, p) if p or not implicit else None
+            s = m.end() if m else p
+            e = self.args_end(s) if m else self.end(s, ";\n" if p or not implicit else "")
             if self.stdin and lang in ("awk", "pl", "rb") and re.fullmatch(r"\s*((uc|lc|reverse)(first)?)?\s*", code[s:e]): return True
-            if any(s <= a < e and self.exposed(a, b, s) for a, b in src): return True
+            if self.hit(src, s, e): return True
         return False
 
 def short(args, first=0):
@@ -1033,6 +1096,8 @@ def fallback(c):
     """Text patterns, used only when the command cannot be parsed or takes too long."""
     v = r"\w{0,60}(?:" + WORDS + r")"
     for p in (r"\b(?:echo|printf|print)\b[^|;\n]{0,500}?\$\{?" + v, r"\bprintenv\s{1,9}" + v, r"<<<\s{0,9}\"?\$\{?" + v, r"\b(?:declare|typeset)\s{1,9}-p\s{1,9}" + v,
+              r"(?:print|console\.\w{1,9}|puts|echo|write)\b[^\n]{0,200}?(?:environ|getenv|process\.env|ENV)\b[^\n]{0,20}?" + v, r"\bnode\s[^\n]{0,40}?-p\s[^\n]{0,20}?process\.env\b[^\n]{0,3}?" + v,
+              r"(?:^|[;&|(\n])[ \t]{0,20}(?:sudo\s+)?(?:env|printenv|export -p|declare -p)[ \t]{0,20}(?:$|[;&)\n]|\|\s{0,9}(?:sort|cat|less|more|head|tail)\b)",
               r"\b(?:env|set|export -p)\b[^|\n]{0,200}\|\s{0,9}grep[^|\n]{0,200}(?:KEY|TOKEN|SECRET|PASS)", r"\$\{" + v + r"\w{0,60}:-"):
         m = re.search(p, c)
         if m: return m.group(0)

@@ -75,9 +75,13 @@ def endless(_):
     while True: pass
 guard.analyse = endless
 bad = []
-for c, blocked in (("echo $MY_API_KEY", True), ("cat <<< $MY_API_KEY", True), ("printenv MY_API_KEY", True), ("ls -la", False), ("npm test", False)):
+cases = (("echo $MY_API_KEY", True), ("cat <<< $MY_API_KEY", True), ("printenv MY_API_KEY", True), 
+         ("python3 -c \"import os;print(os.environ[\\\"MY_API_KEY\\\"])\"", True), ("node -p process.env.MY_API_KEY", True), ("ls; env", True), ("printenv | sort", True), ("export -p", True),
+         ("env | cut -d= -f1", False), ("env FOO=1 npm test", False), ("python3 -c 'import os; print(os.getcwd())'", False),
+         ("ls -la", False), ("npm test", False))
+for c, blocked in cases:
     start = time.time(); hit = bool(guard.check(c))
     if hit != blocked or time.time() - start > 2: bad.append(("blocked=%s after %.1f s" % (hit, time.time() - start), c))
-report("an endless analysis falls back to the simple patterns", bad, 5)
+report("an endless analysis falls back to the simple patterns", bad, len(cases))
 sys.exit(1 if failed else 0)
 PY

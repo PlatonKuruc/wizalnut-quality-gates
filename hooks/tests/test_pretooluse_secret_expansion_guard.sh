@@ -404,6 +404,23 @@ node -e 'require("child_process").spawnSync("printenv",["MY_API_KEY"],{stdio:"in
 ruby -e 'puts `printenv MY_API_KEY`'
 ruby -e 'system "echo $MY_API_KEY"'
 perl -e 'system("env")'
+python3 - <<'EOF'⏎import os⏎# don't print it⏎print(os.environ["MY_API_KEY"])⏎EOF
+python3 - <<'EOF'⏎import os⏎# what's in the environment⏎print(dict(os.environ))⏎EOF
+python3 - <<'EOF'⏎import os⏎x = 1  # it's a trailing comment⏎print(os.environ["MY_API_KEY"])⏎EOF
+python3 - <<'EOF'⏎"""Say "it's" here (one"""⏎import os⏎print(os.environ["MY_API_KEY"])⏎EOF
+python3 - <<'EOF'⏎import os⏎print("a # b", os.environ["MY_API_KEY"])⏎EOF
+node - <<'EOF'⏎// what's the key⏎console.log(process.env.MY_API_KEY)⏎EOF
+node - <<'EOF'⏎/* what's⏎ the key */⏎console.log(process.env.MY_API_KEY)⏎EOF
+node - <<'EOF'⏎const q = s => s.replace(/['"]/g, "")⏎console.log(process.env.MY_API_KEY)⏎EOF
+node - <<'EOF'⏎console.log("https://api.example.com", process.env.MY_API_KEY)⏎EOF
+ruby - <<'EOF'⏎# what's the key⏎puts ENV['MY_API_KEY']⏎EOF
+perl - <<'EOF'⏎# what's the key⏎print $ENV{MY_API_KEY};⏎EOF
+perl -e '$x =~ s/"//; print $ENV{MY_API_KEY}'
+php -r '// what"s the key⏎echo getenv("MY_API_KEY");'
+awk 'BEGIN { # what"s the key⏎print ENVIRON["MY_API_KEY"] }'
+cat > /tmp/s.py <<'EOF'⏎import os⏎# don't print it⏎print(os.environ["MY_API_KEY"])⏎EOF⏎python3 /tmp/s.py
+python3 - <<'EOF'⏎import os⏎def show(name, value):⏎    print(name, value)⏎show("k", os.environ["MY_API_KEY"])⏎EOF
+python3 - <<'EOF'⏎import os⏎def show(name, value):⏎    print(value)⏎show(value=os.environ["MY_API_KEY"], name="k")⏎EOF
 CASES
 
 cases 0 'harmless commands -> allow' <<'CASES'
@@ -667,6 +684,14 @@ env | grep -o '^[A-Z_]*KEY='
 python3 -c 'import subprocess,json; d=json.load(open("p.json")); print(d["env"]["NAME"]); subprocess.run(["ls"])'
 node -e 'const {execSync}=require("child_process"); const p=require("./package.json"); console.log(p["env"], execSync("git status").toString())'
 python3 - <<'EOF'⏎import subprocess⏎for l in("a","b"): print(l)⏎cfg = {"set": 1, "env": "prod"}⏎subprocess.run(["docker", "compose", "up", "-d"])⏎EOF
+python3 - <<'EOF'⏎import os⏎# print(os.environ['MY_API_KEY'])⏎print('ok')⏎EOF
+node - <<'EOF'⏎// console.log(process.env.MY_API_KEY)⏎console.log('ok')⏎EOF
+node - <<'EOF'⏎/* it's off:⏎console.log(process.env.MY_API_KEY) */⏎console.log('ok')⏎EOF
+ruby - <<'EOF'⏎# puts ENV['MY_API_KEY']⏎puts 'ok'⏎EOF
+perl -e 'print "a # b\n"; # print $ENV{MY_API_KEY}'
+node -e 'console.log("https://api.example.com", process.env.MY_API_KEY ? 1 : 0)'
+python3 - <<'EOF'⏎"""It's a "test" (one"""⏎import os⏎print("MY_API_KEY" in os.environ)⏎EOF
+python3 - <<'EOF'⏎import os⏎def call(name, key):⏎    print("calling", name)⏎call("demo", os.environ["MY_API_KEY"])⏎EOF
 CASES
 
 echo "──────────────"; echo "  passed: $OK · failed: $BAD"; [ "$BAD" -eq 0 ]
