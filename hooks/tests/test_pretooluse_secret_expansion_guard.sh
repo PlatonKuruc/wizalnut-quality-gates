@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # Canary test for pretooluse_secret_expansion_guard.sh
+#   bash test_pretooluse_secret_expansion_guard.sh          # tests the hook next to this folder
 #   QG_HOOKS_DIR=/path/to/hooks bash test_pretooluse_secret_expansion_guard.sh
 # Exit 2 = block, 0 = allow. No real keys: only variable NAMES are used.
+# Nothing below is executed: each command is only handed to the hook as text.
 set -uo pipefail
-HOOKS_DIR="${QG_HOOKS_DIR:-$HOME/.claude/hooks}"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+HOOKS_DIR="${QG_HOOKS_DIR:-$(dirname "$HERE")}"
 HOOK="$HOOKS_DIR/pretooluse_secret_expansion_guard.sh"
 [ -f "$HOOK" ] || { echo "❌ hook not found: $HOOK"; exit 1; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/qg_secret_exp.XXXXXX"); trap 'rm -rf "$T"' EXIT
@@ -18,6 +21,31 @@ print(json.dumps({"session_id": "gate-canary", "hook_event_name": "PreToolUse",
   HOME="${5:-$HOME}" bash "$HOOK" < "$T/payload.json" > /dev/null 2> "$T/stderr"; rc=$?
   if [ "$rc" -eq "$2" ]; then echo "  ✅ $1"; OK=$((OK+1))
   else echo "  ❌ $1 - expected $2, got $rc"; head -3 "$T/stderr" | sed 's/^/       /'; BAD=$((BAD+1)); fi
+}
+
+cases() { # cases <expected_exit> <group>  - reads "label :: command" or "command" lines, "⏎" = newline
+  local rc n=0 bad=0 f label
+  rm -rf "$T/cases"; mkdir -p "$T/cases"
+  python3 -c 'import io, json, os, sys
+for i, line in enumerate(l for l in io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8").read().split("\n") if l):
+    label, sep, cmd = line.partition(" :: ")
+    if not sep: label = cmd = line
+    base = os.path.join(sys.argv[1], "%04d" % i)
+    with io.open(base + ".label", "w", encoding="utf-8") as f: f.write(label + "\n")
+    with open(base + ".json", "w") as f:
+        json.dump({"tool_name": "Bash", "tool_input": {"command": cmd.replace(u"\u23ce", "\n")}}, f)' "$T/cases"
+  for f in "$T"/cases/*.json; do                      # eight at a time
+    { bash "$HOOK" < "$f" > /dev/null 2>&1; echo $? > "${f%.json}.rc"; } &
+    n=$((n+1)); [ $((n % 8)) -ne 0 ] || wait
+  done
+  wait; n=0
+  for f in "$T"/cases/*.json; do
+    rc=$(cat "${f%.json}.rc"); n=$((n+1))
+    if [ "$rc" -eq "$1" ]; then OK=$((OK+1))
+    else IFS= read -r label < "${f%.json}.label"; printf '  ❌ %s: %s - expected %s, got %s\n' "$2" "$label" "$1" "$rc"; bad=$((bad+1)); BAD=$((BAD+1)); fi
+  done
+  [ "$n" -gt 0 ] || { echo "  ❌ $2: no cases were read"; BAD=$((BAD+1)); }
+  echo "  $2: $((n-bad)) of $n as expected"
 }
 
 echo "TESTS - pretooluse_secret_expansion_guard.sh"
@@ -35,5 +63,388 @@ t 'curl with a Bearer header (no printing) -> allow'      0 Bash 'curl -s -H "Au
 t 'bypass marker SECRET_PRINT_OK -> allow'                0 Bash 'echo $MY_API_KEY  # SECRET_PRINT_OK debugging, own risk'
 t 'kill switch SECRET_EXPANSION_GUARD_OFF -> allow'       0 Bash 'echo $MY_API_KEY' "$FAKE_HOME"
 t 'other tool (Write) -> allow'                           0 Write 'echo $MY_API_KEY'
+
+t 'reported: here-string to cat -> BLOCK' 2 Bash 'cat <<< $MY_API_KEY'
+t 'reported: declare -p -> BLOCK' 2 Bash 'declare -p MY_API_KEY'
+t 'reported: python os.environ -> BLOCK' 2 Bash 'python3 -c "import os;print(os.environ[\"MY_API_KEY\"])"'
+
+cases 2 'other ways to print -> BLOCK' <<'CASES'
+quoted here-string :: cat <<< "$MY_API_KEY"
+unquoted here-document :: cat <<EOF⏎key: $MY_API_KEY⏎EOF
+typeset -p :: typeset -p GITHUB_TOKEN
+bare env :: env
+bare printenv :: printenv
+bare set :: set
+env sorted :: env | sort
+export -p :: export -p
+bare export with grep :: export | grep -i secret
+declare -x with grep :: declare -x | grep TOKEN
+env with grep -E :: env | grep -E 'API|DB'
+env with a provider name :: env | grep -i openai
+set with grep :: set | grep DB_PASSWORD
+process environment file :: cat /proc/self/environ
+process environment through tr :: tr '\0' '\n' < /proc/self/environ
+copy to another variable :: x=$MY_API_KEY; echo "$x"
+command substitution :: echo "key is $(printenv MY_API_KEY)"
+backticks :: echo `printenv MY_API_KEY`
+indirect expansion :: name=MY_API_KEY; echo "${!name}"
+indirect expansion in a loop :: for v in MY_API_KEY DB_PASSWORD; do echo "$v=${!v}"; done
+bash -c :: bash -c 'echo $MY_API_KEY'
+sh -c printenv :: sh -c "printenv DB_PASSWORD"
+eval :: eval "echo \$MY_API_KEY"
+python getenv :: python3 -c 'import os; print(os.getenv("MY_API_KEY"))'
+python environ.get :: python3 -c 'import os; print(os.environ.get("MY_API_KEY", "missing"))'
+python f-string :: python3 -c 'import os; print(f"key={os.environ[\"MY_API_KEY\"]}")'
+python variable :: python3 -c 'import os; k=os.environ["MY_API_KEY"]; print("key", k)'
+python whole environment :: python3 -c 'import os; print(dict(os.environ))'
+python here-document :: python3 - <<'EOF'⏎import os⏎print(os.environ["MY_API_KEY"])⏎EOF
+python sys.stdout.write :: python3 -c 'import os,sys; sys.stdout.write(os.environ["MY_API_KEY"])'
+python subprocess :: python3 -c 'import os; os.system("echo $MY_API_KEY")'
+node console.log :: node -e 'console.log(process.env.MY_API_KEY)'
+node -p :: node -p 'process.env.MY_API_KEY'
+node whole environment :: node -e 'console.log(process.env)'
+ruby puts :: ruby -e 'puts ENV["MY_API_KEY"]'
+perl print :: perl -e 'print $ENV{MY_API_KEY}'
+perl print with newline :: perl -e 'print "$ENV{MY_API_KEY}\n"'
+php echo :: php -r 'echo getenv("MY_API_KEY");'
+awk ENVIRON :: awk 'BEGIN{print ENVIRON["MY_API_KEY"]}'
+awk -v :: awk -v k="$MY_API_KEY" 'BEGIN{print k}'
+jq env :: jq -n 'env.MY_API_KEY'
+jq $ENV :: jq -n '$ENV.MY_API_KEY'
+jq --arg :: jq -n --arg k "$MY_API_KEY" '{key: $k}'
+tee from a here-string :: tee /tmp/copy <<< "$MY_API_KEY"
+base64 :: echo "$MY_API_KEY" | base64
+xxd from a here-string :: xxd <<< "$MY_API_KEY"
+rev :: rev <<< $MY_API_KEY
+cut that keeps everything :: echo "$MY_API_KEY" | cut -c1-
+cut of a long prefix :: echo "$MY_API_KEY" | cut -c1-40
+sed that masks one character only :: echo "$MY_API_KEY" | sed 's/./*/'
+stderr :: echo "$MY_API_KEY" >&2
+only stderr discarded :: echo "$MY_API_KEY" 2>/dev/null
+safe check first then a print :: [ -n "$MY_API_KEY" ] && echo "$MY_API_KEY"
+length first then a print :: echo ${#MY_API_KEY}; echo $MY_API_KEY
+:? inside echo :: echo "${MY_API_KEY:?missing}"
+:+ that expands the value :: echo "${MY_API_KEY:+$MY_API_KEY}"
+trace with set -x :: set -x; curl -H "Authorization: Bearer $MY_API_KEY" https://api.example.com
+trace with bash -x :: bash -xc 'curl -u "user:$DB_PASSWORD" https://api.example.com'
+curl -v :: curl -v -H "Authorization: Bearer $MY_API_KEY" https://api.example.com/v1/items
+file written and read back :: echo "$MY_API_KEY" > /tmp/k; cat /tmp/k
+process substitution :: cat <(echo "$MY_API_KEY")
+read :: read -r line <<< "$MY_API_KEY"; echo "$line"
+while read over env :: env | while read -r line; do echo "$line"; done
+while read with process substitution :: while IFS= read -r l; do echo "$l"; done < <(printenv)
+function argument :: show() { echo "$1"; }; show "$MY_API_KEY"
+absolute path :: /usr/bin/printenv MY_API_KEY
+sudo env :: sudo env
+command prefix :: command printenv MY_API_KEY
+xargs :: echo "$MY_API_KEY" | xargs echo
+braces :: { echo "$MY_API_KEY"; }
+subshell :: (cd /tmp && echo "$MY_API_KEY")
+inside if :: if [ -n "$MY_API_KEY" ]; then echo "$MY_API_KEY"; fi
+default assigned conditionally :: [ -z "$MY_API_KEY" ] && MY_API_KEY=none; echo $MY_API_KEY
+variable as a command :: $MY_API_KEY
+array :: a=("$MY_API_KEY" x); echo "${a[0]}"
+printf -v :: printf -v out '%s' "$MY_API_KEY"; echo "$out"
+lower-case name :: echo "$api_key"
+case transformation :: echo "${MY_API_KEY^^}"
+ps with environment :: ps eww
+docker exec env :: docker exec app env
+docker exec sh -c :: docker compose exec web sh -c 'echo $DB_PASSWORD'
+script written and run :: cat > /tmp/s.py <<'EOF'⏎import os⏎print(os.environ["MY_API_KEY"])⏎EOF⏎python3 /tmp/s.py
+pipe to bash :: echo 'echo $MY_API_KEY' | bash
+case statement :: case x in x) echo "$MY_API_KEY";; esac
+split across lines :: echo \⏎  "$MY_API_KEY"
+split quotes :: ec''ho "$MY_API_KEY"
+envsubst :: echo 'k=$MY_API_KEY' | envsubst
+zsh print :: print -r -- $MY_API_KEY
+echo $MY_API_KEY | tee /dev/stderr >/dev/null
+echo "$MY_API_KEY" | cat -n | head -5
+python3 -c "print('$MY_API_KEY')"
+node -e "console.log(process.env['MY_API_KEY'])"
+node -e 'const {MY_API_KEY:k}=process.env; console.log(k)'
+node -e 'for (const [k,v] of Object.entries(process.env)) console.log(k,v)'
+node -e 'process.stdout.write(process.env.MY_API_KEY)'
+python3 -c 'import os⏎for k,v in os.environ.items(): print(k,v)'
+python3 -c 'import os⏎for k in os.environ:⏎  print(k, os.environ[k])'
+python3 -c 'from os import environ as e; print(e["MY_API_KEY"])'
+python3 -c 'import os; e=os.environ; print(e["MY_API_KEY"])'
+python3 -c 'import os,json; print(json.dumps(dict(os.environ)))'
+python3 -c 'import os; n="MY_API_KEY"; print(os.environ[n])'
+python3 -c 'import os; print(os.environ["MY_API_KEY"][::-1])'
+python3 -c 'import os,base64; print(base64.b64encode(os.environ["MY_API_KEY"].encode()))'
+python3 -c 'import os; print("key: %s" % os.environ["MY_API_KEY"])'
+python3 -c 'import os; print("key: {}".format(os.environ["MY_API_KEY"]))'
+python3 -c 'import os; [print(c) for c in os.environ["MY_API_KEY"]]'
+python3 -c 'import os; raise SystemExit(os.environ["MY_API_KEY"])'
+python3 -c 'import subprocess; print(subprocess.check_output(["printenv","MY_API_KEY"]))'
+python3 -c 'print(open("/proc/self/environ").read())'
+perl -le 'print for map {"$_=$ENV{$_}"} keys %ENV'
+ruby -e 'ENV.each{|k,v| puts "#{k}=#{v}"}'
+ruby -e 'p ENV.to_h'
+awk 'BEGIN{for(k in ENVIRON) print k"="ENVIRON[k]}'
+jq -n env
+jq -n '$ENV'
+MY_API_KEY=$MY_API_KEY bash -c 'printenv MY_API_KEY'
+X=$MY_API_KEY python3 -c 'import os; print(os.environ["X"])'
+X=$MY_API_KEY bash -c 'echo $X'
+export X=$MY_API_KEY; printenv X
+declare -p | grep MY_API_KEY
+(set -o posix; set) | grep KEY
+for i in 1; do echo $MY_API_KEY; done | cat
+while true; do echo $MY_API_KEY; break; done
+f() { printenv MY_API_KEY; }; f
+function f { echo $MY_API_KEY; }; f
+echo "$(echo "$MY_API_KEY")"
+echo "$(<<<"$MY_API_KEY" cat)"
+<<< $MY_API_KEY cat
+cat <<-EOF⏎	$MY_API_KEY⏎	EOF
+a=MY_API_KEY; printenv $a
+a=MY_API; b=_KEY; n=$a$b; echo ${!n}
+eval echo \$MY_API_KEY
+p=echo; $p $MY_API_KEY
+"echo" $MY_API_KEY
+\echo $MY_API_KEY
+nohup printenv MY_API_KEY
+timeout 5 printenv MY_API_KEY
+env -u FOO printenv MY_API_KEY
+echo $MY_API_KEY &
+true && { env; } | head
+time env
+cat /proc/$$/environ
+strings /proc/1/environ
+xargs -0 -n1 < /proc/self/environ
+tail -c +1 <<< $MY_API_KEY
+grep . <<< "$MY_API_KEY"
+awk '{print}' <<< "$MY_API_KEY"
+awk 1 <<< "$MY_API_KEY"
+awk '{print $1}' <<< "$MY_API_KEY"
+sed -n p <<< "$MY_API_KEY"
+python3 -c 'import sys; print(sys.stdin.read())' <<< "$MY_API_KEY"
+python3 -c 'import sys; print(sys.argv[1])' "$MY_API_KEY"
+perl -pe '' <<< "$MY_API_KEY"
+perl -ne 'print' <<< "$MY_API_KEY"
+jq -R . <<< "$MY_API_KEY"
+dd status=none <<< "$MY_API_KEY"
+diff <(echo "$MY_API_KEY") <(echo x)
+curl -sv -u "me:$DB_PASSWORD" https://api.example.com
+curl --trace-ascii - -d "k=$MY_API_KEY" https://api.example.com
+curl -vH "Authorization: Bearer $MY_API_KEY" https://api.example.com
+set -x; [ -n "$MY_API_KEY" ]
+set -euxo pipefail; login --token "$MY_API_KEY"
+set -o xtrace; login "$MY_API_KEY"
+echo "$PGPASSWORD"
+printf '%q' "$MY_API_KEY"
+echo "${MY_API_KEY:0:40}"
+echo ${MY_API_KEY:1}
+echo ${MY_API_KEY@Q}
+echo ${MY_API_KEY%x}
+mapfile -t a <<< "$MY_API_KEY"; echo "${a[@]}"
+set -- "$MY_API_KEY"; echo "$1"
+bash <<'EOF'⏎echo $MY_API_KEY⏎EOF
+bash <(echo 'echo $MY_API_KEY')
+cat > r.sh <<'EOF'⏎echo $MY_API_KEY⏎EOF⏎chmod +x r.sh; bash r.sh
+cat > r.sh <<'EOF'⏎echo $MY_API_KEY⏎EOF⏎chmod +x r.sh && ./r.sh
+ssh host.example.com "echo $MY_API_KEY"
+kubectl exec pod -- env
+kubectl exec pod -- printenv DB_PASSWORD
+docker run --rm -e MY_API_KEY alpine printenv MY_API_KEY
+echo $MY_API_KEY | tr a-z A-Z
+echo $MY_API_KEY | sed 's/x/y/'
+echo $MY_API_KEY | grep -o .
+env | grep -v PATH
+env -0 | tr '\0' '\n'
+env | cat
+if env | grep KEY; then echo y; fi
+test -z "$MY_API_KEY" || echo $MY_API_KEY
+python -c 'import os; print(os.environ)'
+uv run python -c 'import os; print(os.environ["MY_API_KEY"])'
+python3 -c "import os; print({k:v for k,v in os.environ.items() if 'KEY' in k})"
+node --eval "console.log(JSON.stringify(process.env, null, 2))"
+echo -e "a\n$MY_API_KEY"
+echo ${!MY_API_KEY}$MY_API_KEY
+coproc cat; echo "$MY_API_KEY"
+osascript -e 'x'; echo "$MY_API_KEY"
+echo $'x' $MY_API_KEY
+printenv | grep -i key
+launchctl getenv MY_API_KEY
+typeset | grep KEY
+echo "$MY_API_KEY" > /dev/stdout
+echo "$MY_API_KEY" > /dev/tty
+cat < <(echo $MY_API_KEY)
+echo x{$MY_API_KEY,y}
+CASES
+
+cases 0 'harmless commands -> allow' <<'CASES'
+existence with an if :: if [ -z "${MY_API_KEY:-}" ]; then echo missing; else echo set; fi
+existence with [[ :: [[ -n "$MY_API_KEY" ]] && echo set
+:+ marker :: echo "key: ${MY_API_KEY:+set}"
+required check :: : "${MY_API_KEY:?not set}"
+length :: echo "${#MY_API_KEY}"
+short prefix :: echo "${MY_API_KEY:0:4}..."
+last characters :: echo "...${MY_API_KEY: -4}"
+hash :: printf %s "$MY_API_KEY" | shasum -a 256
+hash from a here-string :: sha256sum <<< "$MY_API_KEY"
+character count :: echo -n "$MY_API_KEY" | wc -c
+mask :: echo "$MY_API_KEY" | sed 's/./*/g'
+prefix through a substitution :: echo "prefix $(printf %s "$MY_API_KEY" | cut -c1-4)"
+names only with cut :: env | cut -d= -f1 | sort
+names only after grep :: env | grep -i key | cut -d= -f1
+names only with sed :: env | grep TOKEN | sed 's/=.*/=***/'
+names only with awk :: env | awk -F= '/KEY/{print $1}'
+names only with compgen :: compgen -e | grep KEY
+quiet grep :: env | grep -q MY_API_KEY && echo set
+count grep :: env | grep -c TOKEN
+printenv to /dev/null :: printenv MY_API_KEY >/dev/null && echo set
+declare -p to /dev/null :: declare -p MY_API_KEY &>/dev/null && echo set
+harmless variable :: printenv PATH
+env with a harmless pattern :: env | grep -i node_env
+env PATH :: env | grep '^PATH='
+env running a command :: env NODE_ENV=test npm test
+set -euo pipefail :: set -euo pipefail; npm run build
+set -x without a secret :: set -x; ls -la
+export from a file :: export MY_API_KEY="$(cat ~/.config/example/key)"
+load an env file :: set -a; source .env; set +a; npm start
+curl header :: curl -sS -H "Authorization: Bearer $MY_API_KEY" https://api.example.com/v1/items | jq .
+curl -v without a secret :: curl -v https://example.com
+curl with json from jq :: jq -n --arg k "$MY_API_KEY" '{key:$k}' | curl -d @- https://api.example.com
+docker login :: echo "$DOCKER_PASSWORD" | docker login -u demo --password-stdin
+gh secret set :: gh secret set MY_API_KEY --body "$MY_API_KEY"
+write to a file :: echo "MY_API_KEY=$MY_API_KEY" >> .env.local
+here-document to a file :: cat > config.ini <<EOF⏎token = $MY_API_KEY⏎EOF
+here-document to a tool :: kubectl apply -f - <<EOF⏎password: $DB_PASSWORD⏎EOF
+literal in single quotes :: grep -rn 'echo $MY_API_KEY' src/
+escaped dollar :: echo "run: export MY_API_KEY=\$MY_API_KEY"
+quoted here-document :: cat > demo.sh <<'EOF'⏎echo $MY_API_KEY⏎EOF
+commit message :: git commit -m 'block echo $MY_API_KEY'
+comment :: ls # echo $MY_API_KEY
+python set check :: python3 -c 'import os; print("MY_API_KEY" in os.environ)'
+python bool :: python3 -c 'import os; print(bool(os.environ.get("MY_API_KEY")))'
+python length :: python3 -c 'import os; print(len(os.environ["MY_API_KEY"]))'
+python prefix :: python3 -c 'import os; print(os.environ["MY_API_KEY"][:4])'
+python conditional :: python3 -c 'import os; print("set" if os.getenv("MY_API_KEY") else "missing")'
+python harmless variable :: python3 -c 'import os; print(os.environ["HOME"])'
+python names :: python3 -c 'import os; print(sorted(os.environ))'
+python using the key :: python3 -c 'import os,urllib.request as u; r=u.Request("https://api.example.com", headers={"Authorization": os.environ["MY_API_KEY"]}); print(u.urlopen(r).status)'
+node boolean :: node -e 'console.log(!!process.env.MY_API_KEY)'
+node conditional :: node -p 'process.env.MY_API_KEY ? "set" : "missing"'
+node length :: node -e 'console.log((process.env.MY_API_KEY || "").length)'
+node names :: node -e 'console.log(Object.keys(process.env))'
+harmless names :: echo "$AUTHOR $KEYBOARD_LAYOUT $MAX_TOKENS $SSH_KEY_PATH"
+loop variable named key :: for key in a b c; do echo "$key"; done
+jq keys :: jq -r '.scripts | keys[]' package.json
+plain echo :: echo "done"
+git status :: git status --short && git diff --stat
+npm test :: npm test 2>&1 | tail -20
+grep source :: grep -rn "API_KEY" src/ | head
+find :: find . -name '*.py' -not -path './node_modules/*' | xargs wc -l
+ps aux :: ps aux | grep node
+docker ps :: docker ps --format '{{.Names}}'
+awk column :: ls -l | awk '{print $5, $9}'
+python one-liner :: python3 -c 'print(sum(range(10)))'
+python here-document :: python3 - <<'EOF'⏎import json⏎print(json.dumps({"token": 1}))⏎EOF
+virtual environment :: python3 -m venv env && . env/bin/activate
+arithmetic loop :: for ((i=0; i<3; i++)); do echo $i; done
+case :: case "$1" in start|run) npm start;; *) echo "usage";; esac
+function :: build() { npm run build; }; build
+ssh :: ssh host.example.com 'systemctl status app'
+env | wc -l
+env | sort | cut -d= -f1
+env | grep -oE '^[^=]+'
+env | awk -F= '{print $1}'
+env | sed 's/=.*//'
+env | grep -E '^(NODE|PATH|HOME)'
+printenv HOME USER
+which env printenv
+conda env list
+export PATH="$HOME/bin:$PATH"
+declare -f build
+declare -a list=(a b c); echo "${list[@]}"
+local x=1
+TOKEN=$(gh auth token); curl -H "Authorization: Bearer $TOKEN" https://api.example.com
+API=$(curl -s https://example.com); echo "$API"
+python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])' < package.json
+cat package.json | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])'
+node -e 'console.log(process.env.NODE_ENV)'
+node -e 'console.log(process.version)'
+node -e 'fetch("https://api.example.com",{headers:{Authorization:`Bearer ${process.env.MY_API_KEY}`}}).then(r=>console.log(r.status))'
+node -e 'const c=new Client({apiKey:process.env.MY_API_KEY}); c.list().then(r=>console.log(r.data))'
+python3 - <<'EOF'⏎import os⏎from example import Client⏎c = Client(api_key=os.environ["MY_API_KEY"])⏎for item in c.list():⏎    print(item.id, item.name)⏎EOF
+python3 - <<'EOF'⏎import os, requests⏎key = os.environ.get("MY_API_KEY")⏎if not key:⏎    raise SystemExit("MY_API_KEY is missing")⏎r = requests.get("https://api.example.com", headers={"Authorization": f"Bearer {key}"})⏎print(r.status_code, r.text[:200])⏎EOF
+python3 - <<'EOF'⏎import os, requests⏎headers = {"Authorization": "Bearer " + os.environ["MY_API_KEY"]}⏎r = requests.get("https://api.example.com", headers=headers)⏎print(r.json())⏎EOF
+python3 -c 'import os; k=os.environ["MY_API_KEY"]; print(len(k), k[:4])'
+python3 -c 'import os; assert os.environ["MY_API_KEY"], "missing"'
+python3 -c 'import os; print([k for k in os.environ if "KEY" in k])'
+python3 -c 'import os,hashlib; print(hashlib.sha256(os.environ["MY_API_KEY"].encode()).hexdigest())'
+perl -e 'print length $ENV{MY_API_KEY}'
+ruby -e 'puts ENV.key?("MY_API_KEY")'
+php -r 'echo strlen(getenv("MY_API_KEY"));'
+awk -F: '{print $1}' /etc/passwd
+awk '{print length($0)}' <<< "$MY_API_KEY"
+test -n "$MY_API_KEY" && echo ok || echo no
+echo "$MY_API_KEY" > key.txt
+echo "$MY_API_KEY" | pbcopy
+echo "$MY_API_KEY" | vercel env add MY_API_KEY production
+npx wrangler secret put MY_API_KEY <<< "$MY_API_KEY"
+docker run -e MY_API_KEY="$MY_API_KEY" -p 80:80 demo
+docker run --rm --env-file .env demo npm test
+docker compose exec web npm run env-check
+ssh host.example.com
+psql "$DATABASE_URL" -c 'select 1'
+PGPASSWORD="$DB_PASSWORD" psql -h localhost -c 'select 1'
+mysql -p"$DB_PASSWORD" -e 'show tables'
+git clone "https://x:$GITHUB_TOKEN@github.com/example/demo.git"
+{ env; } > /dev/null
+{ env; } > /tmp/e.txt
+(env) | wc -l
+for k in MY_API_KEY DB_PASSWORD; do [ -n "${!k}" ] && echo "$k set" || echo "$k missing"; done
+for k in MY_API_KEY DB_PASSWORD; do printenv "$k" >/dev/null && echo "$k ok"; done
+for k in MY_API_KEY DB_PASSWORD; do v="${!k}"; echo "$k: ${#v}"; done
+while IFS='=' read -r k v; do echo "$k"; done < <(env)
+set -x; npm test; set +x; login "$MY_API_KEY"
+set -o pipefail; ls | head
+bash -c 'echo hello'
+bash script.sh "$MY_API_KEY"
+python3 script.py --token "$MY_API_KEY"
+tar -xvf a.tar && ls -la | grep key
+ls ~/.ssh/*.pub
+cat README.md | head -c 200
+sed -n '1,20p' hooks/guard.sh
+printf '%s\n' "$HOME" | sed 's|/|_|g'
+echo "tokens: $TOTAL_TOKENS"
+echo "$((3 + 4))"
+x=${MY_VAR:-default}; echo "$x"
+echo "a (b) c" 'd | e' "f; g"
+echo a\;b; echo "it's"
+find . -type f -exec grep -l TOKEN {} \;
+find . -name "*.js" -print0 | xargs -0 grep -n "process.env"
+jq '.env' config.json
+jq -r '.environment.name' config.json
+gh pr view 3 --json title --jq .title
+git log --author="$AUTHOR" --oneline
+make test ENV=ci
+openssl rand -hex 32
+openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" body.json
+echo "$WEBHOOK_SECRET" | openssl dgst -sha256
+ps -ef | grep python
+ps axo pid,command | head
+if [[ $x =~ ^(a|b)$ ]]; then echo yes; fi
+[[ -f a && ( -d b || -n $c ) ]] || echo no
+cat <<EOF⏎hello $USER⏎EOF
+cat <<'A' > x; cat <<'B' > y⏎1⏎A⏎2⏎B
+arr=(one "two three"); for a in "${arr[@]}"; do echo "$a"; done
+echo ${file%.txt}.md ${path##*/} ${x//a/b}
+! grep -q foo bar && echo none
+sleep 1 & wait
+ls 2>&1 >/dev/null | head; ls &>/dev/null; ls >& out.txt
+echo "$(cat <<'EOF'⏎it's a (test⏎EOF⏎)"
+git commit -m "$(cat <<'EOF'⏎Don't print $MY_API_KEY (it's secret)⏎EOF⏎)"
+case $1 in -h|--help) echo help ;; (x) echo x ;; esac
+echo {1..3} ~/x *.md [a-z]*
+time -p ls
+read -p "Name: " name; echo "$name"
+ls | while read -r f; do echo "$f"; done
+select x in a b; do echo $x; break; done
+until curl -s localhost; do sleep 1; done
+CASES
 
 echo "──────────────"; echo "  passed: $OK · failed: $BAD"; [ "$BAD" -eq 0 ]

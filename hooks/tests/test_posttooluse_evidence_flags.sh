@@ -5,7 +5,7 @@
 # /tmp/qg-verify-<sid>.log. Each case checks exit 0 + what was (not) logged.
 # Prints one line per case; exits non-zero when any case fails.
 set -uo pipefail
-HOOKS_DIR="${QG_HOOKS_DIR:-$HOME/.claude/hooks}"
+HOOKS_DIR="${QG_HOOKS_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 HOOK="$HOOKS_DIR/posttooluse_evidence_flags.sh"
 [ -f "$HOOK" ] || { echo "❌ hook not found: $HOOK"; exit 1; }
 SID="gate-canary"

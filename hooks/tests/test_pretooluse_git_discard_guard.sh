@@ -4,7 +4,7 @@
 # Builds a throwaway git repo in mktemp. Exit 2 = block, 0 = allow.
 # Prints one line per case; exits non-zero when any case fails.
 set -uo pipefail
-HOOKS_DIR="${QG_HOOKS_DIR:-$HOME/.claude/hooks}"
+HOOKS_DIR="${QG_HOOKS_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 HOOK="$HOOKS_DIR/pretooluse_git_discard_guard.sh"
 [ -f "$HOOK" ] || { echo "❌ hook not found: $HOOK"; exit 1; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/qg_git_discard.XXXXXX"); trap 'rm -rf "$T"' EXIT

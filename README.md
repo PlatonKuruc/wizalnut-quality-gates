@@ -27,11 +27,23 @@ That is a real block, not a mockup.
 |---|---|---|
 | **Done gate** | `stop_no_fabricated_evidence.sh` + `posttooluse_evidence_flags.sh` (install both) | The agent ends a turn with "fixed", "works now" or "done" after a code edit it never ran. It also refuses words of approval put in your mouth ("just like you wanted"). |
 | **Git discard guard** | `pretooluse_git_discard_guard.sh` | `git checkout -- <path>`, `git restore`, `git reset --hard`, `git clean -f` when they would throw away uncommitted changes. Shows what would vanish. A clean tree passes silently. |
-| **Secret expansion guard** | `pretooluse_secret_expansion_guard.sh` | `echo $API_KEY`, `printenv TOKEN`, `env \| grep SECRET`, `${KEY:-default}`: anything that would print a secret variable's value into the transcript. Length and prefix checks pass. |
+| **Secret expansion guard** | `pretooluse_secret_expansion_guard.sh` | `echo $API_KEY`, `printenv TOKEN`, `env \| grep SECRET`, `cat <<< $KEY`, `declare -p KEY`, `python3 -c "…print(os.environ[…])"`: common ways to print a secret variable's value into the transcript. Length and prefix checks pass. See [its limits](#secret-expansion-guard-what-it-cannot-catch-reliably). |
 
 Each gate ships with a canary test and a kill switch: `mkdir -p ~/.claude/hooks && touch ~/.claude/hooks/<NAME>_OFF`, with the name in each hook's header (for example `SECRET_EXPANSION_GUARD_OFF`). Installed as a plugin, all three switch off at once with `claude plugin disable wizalnut-quality-gates@wizalnut`.
 
 Requirements: Claude Code 2.x, bash (macOS 3.2 is fine), python3, jq, git.
+
+## Secret expansion guard: what it cannot catch reliably
+
+The guard reads the command text before it runs. It reduces accidents; it is not a sandbox and does not stop someone who is trying to get around it.
+
+- **Secrets in files.** `cat .env`, `cat ~/.aws/credentials` or a private key file are not blocked. Neither are tools that print a stored secret, such as `gh auth token`, `security find-generic-password -w`, `op read` or `docker inspect`.
+- **Scripts on disk.** `python3 script.py`, `bash -x deploy.sh` or `npm run something` may print a secret; the guard does not open the files. It does see a script written and run in the same command.
+- **Split over several commands.** `echo "$MY_API_KEY" > key.txt` is allowed (nothing is printed), so a later `cat key.txt` prints it. The same goes for a variable copied to a harmless name in an earlier command.
+- **Names that do not look secret.** `DATABASE_URL`, `DSN` or `X` can hold a password, but the name does not say so. `env` and `printenv` without arguments are blocked for that reason.
+- **Tools that print what they are given.** Passing a secret to a tool as an argument or on stdin is allowed. If the tool echoes it (an error message, a verbose mode other than `curl -v`, an API that returns the request), the guard cannot know.
+- **Disguised commands.** Encoded text (`base64 -d | bash`), names assembled at run time, custom aliases, and unusual code inside one-liners.
+- **Pieces of a secret.** Up to 12 characters may be shown, for prefix checks. Several such commands together can reveal more.
 
 ## Install as a plugin
 
@@ -68,6 +80,16 @@ echo '{"tool_name":"Bash","tool_input":{"command":"echo $DEMO_API_KEY"}}' \
 ```
 
 You get `BLOCKED - this command would PRINT the value of a secret variable` and `exit 2`.
+
+## Run the tests
+
+```bash
+bash hooks/tests/run_tests.sh
+```
+
+This tests the hooks in this checkout; set `QG_HOOKS_DIR` to test another copy. The same command runs on Linux and macOS for every pull request.
+
+`pretooluse_secret_expansion_guard.sh` is the same file, byte for byte, in [claude-code-secret-print-guard](https://github.com/PlatonKuruc/claude-code-secret-print-guard). Change both together.
 
 ## Each gate on its own
 
