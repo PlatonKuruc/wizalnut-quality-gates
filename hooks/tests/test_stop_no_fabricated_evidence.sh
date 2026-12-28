@@ -5,7 +5,7 @@
 # HOME. BLOCK = exit 2 (class 3) or {"decision":"block"} on stdout (classes 1+2).
 # Prints one line per case; exits non-zero when any case fails.
 set -uo pipefail
-HOOKS_DIR="${QG_HOOKS_DIR:-$HOME/.claude/hooks}"
+HOOKS_DIR="${QG_HOOKS_DIR:-$(cd "$(dirname "$0")/.." && pwd)}"
 HOOK="$HOOKS_DIR/stop_no_fabricated_evidence.sh"
 [ -f "$HOOK" ] || { echo "❌ hook not found: $HOOK"; exit 1; }
 SID="gate-canary"
